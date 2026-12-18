@@ -207,6 +207,96 @@ Because this file is absent, delegation cost/limit knobs that would live here (s
 
 ---
 
+## T3 Code slash-command autocomplete for Pi extensions
+
+T3 Code runs Pi on the server and discovers Pi extension commands by spawning a short-lived RPC process:
+
+```text
+pi --mode rpc --no-session --offline
+```
+
+and asking it for `get_commands`. The resulting `slashCommands` and `skills` lists are sent to T3 clients (including a T3 UI on another machine). The Mac/desktop client does **not** need Pi or the plugins installed locally.
+
+### Symptom
+
+Typing `/` in the T3 composer shows only built-in commands; extension commands such as `/subagents-doctor`, `/subagents-guide`, `/council`, `/parallel-review`, and `/review-loop` from `npm:pi-subagents` never appear. The Mac client is connected to the home server, where the plugins are installed.
+
+On the server, `~/.t3/userdata/logs/boot-service.log` repeatedly shows:
+
+```text
+ERROR provider registry refresh failed; preserving cached providers
+  cause: ProviderDriverError: ... Failed to discover Pi workspace commands.
+  [cause]: PiRpcTimeoutError: Pi RPC discovery failed: timed out after 30000ms.
+```
+
+and sometimes:
+
+```text
+Pi RPC get_state failed: timed out after 15000ms.
+```
+
+T3 then keeps its previous cached provider snapshot, so the autocomplete list stays stale and lacks newly installed plugin commands.
+
+### Why
+
+With this extension set, a full Pi startup took **~33.5 s**, while T3 Code 0.1.15 hardcodes a **30 s** Pi discovery timeout and a **15 s** live-session `get_state` timeout:
+
+- Discovery probe: `pi --mode rpc --no-session --offline` + `get_commands`
+- Live session startup: `pi --mode rpc --session <file> ...` + `get_state`
+
+Most of the startup cost came from `@tintinweb/pi-subagents` loading its 68 TypeScript source files (`src/index.ts`) through jiti instead of its shipped compiled entry (`dist/index.js`), which alone cost ~15 s. The remaining extensions added another ~12 s of module load time, so even without that package startup was ~16 s.
+
+### Fix
+
+1. Make `@tintinweb/pi-subagents` load its compiled build. Back up and edit `~/.pi/agent/npm/node_modules/@tintinweb/pi-subagents/package.json`:
+
+   ```json
+   "pi": {
+     "extensions": ["./dist/index.js"],
+     "skills": ["./skills"]
+   }
+   ```
+
+   (It ships `./src/index.ts` in the manifest, but `./dist/index.js` is already built and loads in ~2.3 s instead of ~17 s, cutting full discovery to ~18 s.) This manifest edit can be overwritten by a package update; reapply after updating `@tintinweb/pi-subagents`.
+
+2. Raise T3 Code's Pi probe timeout in `~/.config/systemd/user/t3code.service`:
+
+   ```ini
+   [Service]
+   Environment=T3CODE_HOME=/home/kalol/.t3
+   Environment=T3CODE_PI_PROBE_TIMEOUT_MS=120000
+   ```
+
+   Then reload and restart the user service:
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user restart t3code.service
+   ```
+
+   `T3CODE_<PROVIDER>_PROBE_TIMEOUT_MS` only extends T3's provider discovery/probe deadline; it does not change the live-session request timeout.
+
+3. If T3 is still on the bundled runtime where live `get_state` times out at 15 s, either update T3 Code to a build with a configurable Pi request timeout, or patch the 0.1.15 runtime binary conservatively. In 0.1.15 the constants are in the compiled `~/.t3/runtime/versions/0.1.15/t3` file:
+
+   - `zK=15e3` (default 15 s live request timeout) → `zK=60e3`
+   - `MK=3e4` (default 30 s Pi discovery timeout) → `MK=9e4`
+
+   Replace only these exact byte strings in a copy, keep a backup (`t3.orig-0.1.15`), preserve executable permissions, and atomically `mv` the replacement into place. **This binary patch is overwritten by T3 updates**; the durable fix is the `@tintinweb` manifest change plus the systemd timeout env, or a newer T3 release exposing the Pi request timeout.
+
+4. After the restart, in T3 UI open **Settings → Providers → Pi → Refresh** (or start a new thread), then type `/` in a Pi thread. The composer should include `/subagents-doctor`, `/subagents-guide`, `/council`, `/parallel-review`, `/review-loop`, and the other extension commands; skills appear under `$`.
+
+### Verify on the server
+
+Run the same probe T3 runs and confirm the response arrives well under the 30 s deadline:
+
+```bash
+timeout 60 bash -c 'printf "%s\n" "{\"type\":\"get_commands\",\"id\":\"test-1\"}" | pi --mode rpc --no-session --offline'
+```
+
+With the compiled `@tintinweb` entry the full `get_commands` response should take ~18 s on this machine (vs ~33.5 s before). Check `~/.t3/userdata/logs/boot-service.log` after a refresh: the `Pi RPC discovery failed` / `provider registry refresh failed` lines should stop.
+
+---
+
 ## Restore checklist
 
 1. Install Pi (`npm i -g @earendil-works/pi-coding-agent`, Pi ≥ 1.4.0 for the bridge; this setup runs 1.5.2) and T3 Code, then add the T3 ↔ Pi integration.
@@ -219,6 +309,7 @@ Because this file is absent, delegation cost/limit knobs that would live here (s
 8. `/login` to re-authenticate the model provider(s), then set `defaultProvider` / `defaultModel` if the IDs moved.
 9. `/reload` (or `/t3-reload` inside T3 Code) to load extensions, agents, skills, and workflows.
 10. Verify: `pi_subagent_workflow({ "action": "list" })` shows `triage-review` (and `text-pipeline` only once its script exists), and `subagent({ "action": "list" })` shows the eight user agents plus the packaged built-ins. Run `subagent({ "action": "list" })` *after* delegation is authorized in the session, or activate the tool first.
+11. Configure T3 Code Pi autocomplete discovery: set `T3CODE_PI_PROBE_TIMEOUT_MS=120000` in the user `t3code.service`, and ensure `@tintinweb/pi-subagents` points at its compiled `dist/index.js` entry (see *T3 Code slash-command autocomplete for Pi extensions*). Refresh the Pi provider and type `/` in a Pi thread to verify extension commands appear.
 
 ---
 
